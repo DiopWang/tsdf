@@ -8,16 +8,18 @@
 // CUDA 核函数：根据深度图像整合 TSDF（截断符号距离场）体素网格
 // 该函数在 GPU 上并行运行，每个线程负责处理体素网格中的一部分（通常是一行）
 __global__
-void Integrate(float * cam_K, float * cam2base, float * depth_im,
+void Integrate(float * cam_K, float * cam2base, float * depth_im, float *color_im, // 新增：颜色图
                int im_height, int im_width, int voxel_grid_dim_x, int voxel_grid_dim_y, int voxel_grid_dim_z,
                float voxel_grid_origin_x, float voxel_grid_origin_y, float voxel_grid_origin_z, float voxel_size, float trunc_margin,
-               float * voxel_grid_TSDF, float * voxel_grid_weight) {
+               float * voxel_grid_TSDF, float * voxel_grid_weight, float *voxel_grid_color) { // 新增：颜色体素
 
   // 计算当前线程对应的体素网格索引 (Z, Y)
   // blockIdx.x 对应 grid 的 Z 轴索引
   // threadIdx.x 对应 grid 的 Y 轴索引
   int pt_grid_z = blockIdx.x;
   int pt_grid_y = threadIdx.x;
+
+  const float color_const = 256.0f * 256.0f;
 
   // 遍历 X 轴方向上的每一个体素
   for (int pt_grid_x = 0; pt_grid_x < voxel_grid_dim_x; ++pt_grid_x) {
@@ -86,6 +88,29 @@ void Integrate(float * cam_K, float * cam2base, float * depth_im,
     float weight_new = weight_old + 1.0f;
     voxel_grid_weight[volume_idx] = weight_new;
     voxel_grid_TSDF[volume_idx] = (voxel_grid_TSDF[volume_idx] * weight_old + dist) / weight_new;
+
+    // Integrate color（和 python 版逻辑保持一致）
+    if (color_im != nullptr && voxel_grid_color != nullptr) {
+      float old_color = voxel_grid_color[volume_idx];
+      float old_b = floorf(old_color / color_const);
+      float old_g = floorf((old_color - old_b * color_const) / 256.0f);
+      float old_r = old_color - old_b * color_const - old_g * 256.0f;
+
+      float new_color = color_im[pt_pix_y * im_width + pt_pix_x];
+      float new_b = floorf(new_color / color_const);
+      float new_g = floorf((new_color - new_b * color_const) / 256.0f);
+      float new_r = new_color - new_b * color_const - new_g * 256.0f;
+
+      new_b = fminf(255.0f,
+                    roundf((old_b * weight_old + new_b) / weight_new));
+      new_g = fminf(255.0f,
+                    roundf((old_g * weight_old + new_g) / weight_new));
+      new_r = fminf(255.0f,
+                    roundf((old_r * weight_old + new_r) / weight_new));
+
+      voxel_grid_color[volume_idx] =
+          new_b * color_const + new_g * 256.0f + new_r;
+    }
   }
 }
 
@@ -98,9 +123,9 @@ int main(int argc, char * argv[]) {
 
   // 包含 RGB-D 帧和相机位姿文件的文件夹路径
   std::string data_path = "data/rgbd-frames";
-  int base_frame_idx = 150;    // 基准帧索引 (定义世界坐标系的原点)
-  int first_frame_idx = 150;   // 开始处理的第一帧索引
-  float num_frames = 50;       // 要处理的总帧数
+  int base_frame_idx = 0;    // 基准帧索引 (定义世界坐标系的原点)
+  int first_frame_idx = 0;   // 开始处理的第一帧索引
+  float num_frames = 1000;       // 要处理的总帧数
 
   // 变量声明
   float cam_K[3 * 3];       // 相机内参矩阵
@@ -110,16 +135,19 @@ int main(int argc, char * argv[]) {
   int im_width = 640;
   int im_height = 480;
   float depth_im[im_height * im_width]; // 深度图数据缓冲区
+  // 新增：彩色图（打包成 float）
+  float color_im[im_height * im_width]; // 彩色图数据缓冲区
 
   // 体素网格参数 (修改这些参数可以改变重建范围和分辨率)
-  float voxel_grid_origin_x = -1.5f; // 网格原点在 Base Frame 中的坐标 (单位: 米)
-  float voxel_grid_origin_y = -1.5f;
-  float voxel_grid_origin_z = 0.5f;
-  float voxel_size = 0.006f;         // 体素大小 (单位: 米，这里是 6mm)
-  float trunc_margin = voxel_size * 5; // TSDF 截断距离 (通常设为体素大小的几倍)
-  int voxel_grid_dim_x = 500;        // 网格在 X 轴方向的体素数量
-  int voxel_grid_dim_y = 500;
-  int voxel_grid_dim_z = 500;
+  // 这里的设置将覆盖范围扩大约 2 倍 (从 3m 增加到 ~6m)，通过降低分辨率实现
+  float voxel_grid_origin_x = -5.2689f; // 扩大原点偏移
+  float voxel_grid_origin_y = -3.3039f;
+  float voxel_grid_origin_z = -0.2034f; // Z轴也给一点负偏移，防止相机背后的物体被切
+  float voxel_size = 0.007f;         // 6mm
+  float trunc_margin = voxel_size * 5; 
+  int voxel_grid_dim_x = 1308;        // 保持维度不变，显存占用不变
+  int voxel_grid_dim_y = 923;
+  int voxel_grid_dim_z = 799;
 
   // 允许通过命令行参数覆盖上述默认参数
   if (argc > 1) {
@@ -156,28 +184,35 @@ int main(int argc, char * argv[]) {
   // 权重初始化为 0
   float * voxel_grid_TSDF = new float[voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z];
   float * voxel_grid_weight = new float[voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z];
+  float * voxel_grid_color = new float[voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z];
   for (int i = 0; i < voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z; ++i)
     voxel_grid_TSDF[i] = 1.0f;
   memset(voxel_grid_weight, 0, sizeof(float) * voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z);
+  memset(voxel_grid_color, 0, sizeof(float) * voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z);
 
   // 4. 分配 GPU 内存并上传初始化后的网格数据
   float * gpu_voxel_grid_TSDF;
   float * gpu_voxel_grid_weight;
+  float *gpu_voxel_grid_color;   // 新增：颜色体素
   cudaMalloc(&gpu_voxel_grid_TSDF, voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z * sizeof(float));
   cudaMalloc(&gpu_voxel_grid_weight, voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z * sizeof(float));
+  cudaMalloc(&gpu_voxel_grid_color, voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z * sizeof(float)); 
   checkCUDA(__LINE__, cudaGetLastError());
   cudaMemcpy(gpu_voxel_grid_TSDF, voxel_grid_TSDF, voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z * sizeof(float), cudaMemcpyHostToDevice);
   cudaMemcpy(gpu_voxel_grid_weight, voxel_grid_weight, voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z * sizeof(float), cudaMemcpyHostToDevice);
+  cudaMemcpy(gpu_voxel_grid_color, voxel_grid_color, voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z * sizeof(float), cudaMemcpyHostToDevice);
   checkCUDA(__LINE__, cudaGetLastError());
   
   // 分配 GPU 上的辅助变量内存
   float * gpu_cam_K;
   float * gpu_cam2base;
   float * gpu_depth_im;
+  float * gpu_color_im;
   cudaMalloc(&gpu_cam_K, 3 * 3 * sizeof(float));
   cudaMemcpy(gpu_cam_K, cam_K, 3 * 3 * sizeof(float), cudaMemcpyHostToDevice); // 上传内参
   cudaMalloc(&gpu_cam2base, 4 * 4 * sizeof(float));
   cudaMalloc(&gpu_depth_im, im_height * im_width * sizeof(float));
+  cudaMalloc(&gpu_color_im, im_height * im_width * sizeof(float)); 
   checkCUDA(__LINE__, cudaGetLastError());
 
   // 5. 循环处理每一帧深度图，进行 TSDF 融合
@@ -189,6 +224,9 @@ int main(int argc, char * argv[]) {
     // 读取当前帧的深度图
     std::string depth_im_file = data_path + "/frame-" + curr_frame_prefix.str() + ".depth.png";
     ReadDepth(depth_im_file, im_height, im_width, depth_im);
+
+    std::string color_im_file = data_path + "/frame-" + curr_frame_prefix.str() + ".color.jpg";
+    ReadColor(color_im_file, im_height, im_width, color_im);
 
     // 读取当前帧的位姿 (Cam -> World)
     std::string cam2world_file = data_path + "/frame-" + curr_frame_prefix.str() + ".pose.txt";
@@ -202,6 +240,7 @@ int main(int argc, char * argv[]) {
     // 将当前帧数据上传到 GPU
     cudaMemcpy(gpu_cam2base, cam2base, 4 * 4 * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(gpu_depth_im, depth_im, im_height * im_width * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(gpu_color_im, color_im, im_height * im_width * sizeof(float), cudaMemcpyHostToDevice);
     checkCUDA(__LINE__, cudaGetLastError());
 
     std::cout << "Fusing: " << depth_im_file << std::endl;
@@ -210,15 +249,16 @@ int main(int argc, char * argv[]) {
     // Grid 维度: Z * Y
     // Block 维度: 1 (每个 block 只有一个线程，这实际上效率不高，通常 block 会设为 16x16 或 32x32)
     // 每个线程处理一行 X 方向的体素
-    Integrate <<< voxel_grid_dim_z, voxel_grid_dim_y >>>(gpu_cam_K, gpu_cam2base, gpu_depth_im,
+    Integrate <<< voxel_grid_dim_z, voxel_grid_dim_y >>>(gpu_cam_K, gpu_cam2base, gpu_depth_im, gpu_color_im,
                                                          im_height, im_width, voxel_grid_dim_x, voxel_grid_dim_y, voxel_grid_dim_z,
                                                          voxel_grid_origin_x, voxel_grid_origin_y, voxel_grid_origin_z, voxel_size, trunc_margin,
-                                                         gpu_voxel_grid_TSDF, gpu_voxel_grid_weight);
+                                                         gpu_voxel_grid_TSDF, gpu_voxel_grid_weight, gpu_voxel_grid_color);
   }
 
   // 6. 将融合结果从 GPU 下载回 CPU
   cudaMemcpy(voxel_grid_TSDF, gpu_voxel_grid_TSDF, voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z * sizeof(float), cudaMemcpyDeviceToHost);
   cudaMemcpy(voxel_grid_weight, gpu_voxel_grid_weight, voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z * sizeof(float), cudaMemcpyDeviceToHost);
+  cudaMemcpy(voxel_grid_color, gpu_voxel_grid_color, voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z * sizeof(float), cudaMemcpyDeviceToHost);
   checkCUDA(__LINE__, cudaGetLastError());
 
   // 7. 保存结果为点云文件 (.ply)
@@ -226,7 +266,7 @@ int main(int argc, char * argv[]) {
   std::cout << "Saving surface point cloud (tsdf.ply)..." << std::endl;
   SaveVoxelGrid2SurfacePointCloud("tsdf.ply", voxel_grid_dim_x, voxel_grid_dim_y, voxel_grid_dim_z, 
                                   voxel_size, voxel_grid_origin_x, voxel_grid_origin_y, voxel_grid_origin_z,
-                                  voxel_grid_TSDF, voxel_grid_weight, 0.2f, 0.0f);
+                                  voxel_grid_TSDF, voxel_grid_weight, voxel_grid_color, 0.2f, 0.0f);
 
   // 8. 保存原始 TSDF 网格数据到二进制文件 (.bin)
   // 方便后续使用 MATLAB 或其他工具分析
