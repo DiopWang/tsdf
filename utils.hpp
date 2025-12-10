@@ -15,10 +15,21 @@
 // - voxel_grid_weight: 权重值的数组指针
 // - tsdf_thresh: 提取表面的阈值（绝对值小于此值的体素被视为表面点）
 // - weight_thresh: 权重阈值（权重需大于此值才被视为有效）
-void SaveVoxelGrid2SurfacePointCloud(const std::string &file_name, int voxel_grid_dim_x, int voxel_grid_dim_y, int voxel_grid_dim_z,
-                                     float voxel_size, float voxel_grid_origin_x, float voxel_grid_origin_y, float voxel_grid_origin_z,
-                                     float * voxel_grid_TSDF, float * voxel_grid_weight,
-                                     float tsdf_thresh, float weight_thresh) {
+void SaveVoxelGrid2SurfacePointCloud(
+  const std::string &file_name, 
+  int voxel_grid_dim_x, 
+  int voxel_grid_dim_y, 
+  int voxel_grid_dim_z,
+  float voxel_size, 
+  float voxel_grid_origin_x, 
+  float voxel_grid_origin_y, 
+  float voxel_grid_origin_z, 
+  float * voxel_grid_TSDF, 
+  float * voxel_grid_weight,
+  float *voxel_grid_color, // 新增：颜色体素
+  float tsdf_thresh, 
+  float weight_thresh
+  ) {
 
   // 1. 统计满足条件的点总数，用于写入 ply 文件头
   int num_pts = 0;
@@ -34,6 +45,11 @@ void SaveVoxelGrid2SurfacePointCloud(const std::string &file_name, int voxel_gri
   fprintf(fp, "property float x\n");
   fprintf(fp, "property float y\n");
   fprintf(fp, "property float z\n");
+  if (voxel_grid_color != nullptr) {
+    fprintf(fp, "property uchar red\n");
+    fprintf(fp, "property uchar green\n");
+    fprintf(fp, "property uchar blue\n");
+  }
   fprintf(fp, "end_header\n");
 
   // 3. 写入点云数据
@@ -57,6 +73,21 @@ void SaveVoxelGrid2SurfacePointCloud(const std::string &file_name, int voxel_gri
       fwrite(&pt_base_x, sizeof(float), 1, fp);
       fwrite(&pt_base_y, sizeof(float), 1, fp);
       fwrite(&pt_base_z, sizeof(float), 1, fp);
+
+      if (voxel_grid_color != nullptr) {
+        // 解码颜色: color = b*256*256 + g*256 + r
+        float color_val = voxel_grid_color[i];
+        int color_int = static_cast<int>(std::round(color_val));
+        unsigned char b = static_cast<unsigned char>(color_int / (256 * 256));
+        unsigned char g = static_cast<unsigned char>((color_int - b * 256 * 256) / 256);
+        unsigned char r = static_cast<unsigned char>(
+            color_int - b * 256 * 256 - g * 256);
+
+        // PLY 里通常是 RGB 顺序
+        fwrite(&r, sizeof(unsigned char), 1, fp);
+        fwrite(&g, sizeof(unsigned char), 1, fp);
+        fwrite(&b, sizeof(unsigned char), 1, fp);
+      }
     }
   }
   fclose(fp);
@@ -95,6 +126,31 @@ void ReadDepth(std::string filename, int H, int W, float * depth) {
       // 简单的数据清洗：如果深度大于 6米，认为是无效或背景，置为 0
       if (depth[r * W + c] > 6.0f) 
         depth[r * W + c] = 0;
+    }
+}
+
+void ReadColor(const std::string &filename, int H, int W, float *color)
+{
+    cv::Mat color_mat = cv::imread(filename, cv::IMREAD_COLOR);
+    if (color_mat.empty()) {
+        std::cout << "Error: color image file not read! " << filename << std::endl;
+        cv::waitKey(0);
+    }
+
+    if (color_mat.rows != H || color_mat.cols != W) {
+        std::cout << "Warning: color image size mismatch, resizing." << std::endl;
+        cv::resize(color_mat, color_mat, cv::Size(W, H));
+    }
+
+    for (int r = 0; r < H; ++r) {
+        for (int c = 0; c < W; ++c) {
+            cv::Vec3b bgr = color_mat.at<cv::Vec3b>(r, c);
+            unsigned char b = bgr[0];
+            unsigned char g = bgr[1];
+            unsigned char rr = bgr[2];
+            int packed = b * 256 * 256 + g * 256 + rr;
+            color[r * W + c] = static_cast<float>(packed);
+        }
     }
 }
 
