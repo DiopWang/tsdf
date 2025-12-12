@@ -147,6 +147,11 @@ int main(int argc, char * argv[]) {
   int voxel_grid_dim_y = 923;
   int voxel_grid_dim_z = 799;
 
+  cudaEvent_t start, stop;
+  cudaEventCreate(&start);
+  cudaEventCreate(&stop);
+  float total_kernel_time = 0;
+
   // 允许通过命令行参数覆盖上述默认参数
   if (argc > 1) {
     cam_K_file = argv[1];
@@ -268,6 +273,7 @@ int main(int argc, char * argv[]) {
 
     std::cout << "Fusing: " << depth_im_file << std::endl;
 
+    cudaEventRecord(start);
     // 启动 CUDA Kernel 进行融合
     // Grid 维度: Z * Y
     // Block 维度: 1 (每个 block 只有一个线程，这实际上效率不高，通常 block 会设为 16x16 或 32x32)
@@ -276,7 +282,15 @@ int main(int argc, char * argv[]) {
                                                          im_height, im_width, voxel_grid_dim_x, voxel_grid_dim_y, voxel_grid_dim_z,
                                                          voxel_grid_origin_x, voxel_grid_origin_y, voxel_grid_origin_z, voxel_size, trunc_margin,
                                                          gpu_voxel_grid_TSDF, gpu_voxel_grid_weight, gpu_voxel_grid_color);
+    cudaEventRecord(stop);  // <--- 结束计时
+    cudaEventSynchronize(stop); // <--- 强制等待 GPU 跑完
+    
+    float milliseconds = 0;
+    cudaEventElapsedTime(&milliseconds, start, stop);
+    total_kernel_time += milliseconds; // 累加总时间
+
   }
+
 
   // 6. 将融合结果从 GPU 下载回 CPU
   cudaMemcpy(voxel_grid_TSDF, gpu_voxel_grid_TSDF, voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z * sizeof(float), cudaMemcpyDeviceToHost);
@@ -313,6 +327,11 @@ int main(int argc, char * argv[]) {
 
   cudaDestroyTextureObject(texObj);
   cudaFreeArray(cuArray);
+
+  std::cout << "========================================" << std::endl;
+  std::cout << "Total Kernel Time: " << total_kernel_time << " ms" << std::endl;
+  std::cout << "Average Time per Frame: " << total_kernel_time / num_frames << " ms" << std::endl;
+  std::cout << "========================================" << std::endl;
 
   return 0;
 }
