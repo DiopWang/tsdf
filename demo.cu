@@ -8,7 +8,7 @@
 // CUDA 核函数：根据深度图像整合 TSDF（截断符号距离场）体素网格
 // 该函数在 GPU 上并行运行，每个线程负责处理体素网格中的一部分（通常是一行）
 __global__
-void Integrate(float * cam_K, float * cam2base, float * depth_im, float *color_im, // 新增：颜色图
+void Integrate(float * cam_K, float * cam2base, cudaTextureObject_t depth_tex , float *color_im, // 新增：颜色图
                int im_height, int im_width, int voxel_grid_dim_x, int voxel_grid_dim_y, int voxel_grid_dim_z,
                float voxel_grid_origin_x, float voxel_grid_origin_y, float voxel_grid_origin_z, float voxel_size, float trunc_margin,
                float * voxel_grid_TSDF, float * voxel_grid_weight, float *voxel_grid_color) { // 新增：颜色体素
@@ -58,13 +58,12 @@ void Integrate(float * cam_K, float * cam2base, float * depth_im, float *color_i
       continue;
 
     // 4. 获取深度值：读取当前像素位置的深度测量值
-    float depth_val = depth_im[pt_pix_y * im_width + pt_pix_x];
-
-    // 过滤无效的深度值 (小于等于0 或 太远)
-    if (depth_val <= 0 || depth_val > 6)
+    float depth_val = tex2D<float>(depth_tex, (float)pt_pix_x + 0.5f, (float)pt_pix_y + 0.5f);
+    // float depth_val = depth_im[pt_pix_y * im_width + pt_pix_x];
+    if (depth_val <= 0 || depth_val > 6)// 过滤无效的深度值(小于等于0或太远)
       continue;
 
-    // 5. 计算 SDF (Signed Distance Function)：测量值与体素深度的差
+    // 5. 计算SDF(Signed Distance Function)：测量值与体素深度的差
     // diff > 0: 体素在表面之前 (空闲空间)
     // diff < 0: 体素在表面之后 (物体内部)
     float diff = depth_val - pt_cam_z;
@@ -135,7 +134,6 @@ int main(int argc, char * argv[]) {
   int im_width = 640;
   int im_height = 480;
   float depth_im[im_height * im_width]; // 深度图数据缓冲区
-  // 新增：彩色图（打包成 float）
   float color_im[im_height * im_width]; // 彩色图数据缓冲区
 
   // 体素网格参数 (修改这些参数可以改变重建范围和分辨率)
@@ -204,14 +202,37 @@ int main(int argc, char * argv[]) {
   checkCUDA(__LINE__, cudaGetLastError());
   
   // 分配 GPU 上的辅助变量内存
+
+  // 首先，开辟纹理内存空间
+  cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
+  cudaArray* cuArray;
+  cudaMallocArray(&cuArray, &channelDesc, im_width, im_height);
+  // 指定资源描述符
+  struct cudaResourceDesc resDesc;
+  memset(&resDesc, 0, sizeof(resDesc));
+  resDesc.resType = cudaResourceTypeArray;
+  resDesc.res.array.array = cuArray;
+  // 指定纹理描述符
+  struct cudaTextureDesc texDesc;
+  memset(&texDesc, 0, sizeof(texDesc));
+  texDesc.addressMode[0] = cudaAddressModeBorder;
+  texDesc.addressMode[1] = cudaAddressModeBorder;
+  texDesc.filterMode = cudaFilterModePoint;      
+  texDesc.readMode = cudaReadModeElementType;     
+  texDesc.normalizedCoords = 0;// 使用非归一化坐标 (0 ~ width)
+  // 创建纹理对象
+  cudaTextureObject_t texObj = 0;
+  cudaCreateTextureObject(&texObj, &resDesc, &texDesc, NULL);
+  
+
   float * gpu_cam_K;
   float * gpu_cam2base;
-  float * gpu_depth_im;
+  // float * gpu_depth_im;
   float * gpu_color_im;
   cudaMalloc(&gpu_cam_K, 3 * 3 * sizeof(float));
   cudaMemcpy(gpu_cam_K, cam_K, 3 * 3 * sizeof(float), cudaMemcpyHostToDevice); // 上传内参
   cudaMalloc(&gpu_cam2base, 4 * 4 * sizeof(float));
-  cudaMalloc(&gpu_depth_im, im_height * im_width * sizeof(float));
+  // cudaMalloc(&gpu_depth_im, im_height * im_width * sizeof(float)); // 用纹理内存代替
   cudaMalloc(&gpu_color_im, im_height * im_width * sizeof(float)); 
   checkCUDA(__LINE__, cudaGetLastError());
 
@@ -239,7 +260,9 @@ int main(int argc, char * argv[]) {
 
     // 将当前帧数据上传到 GPU
     cudaMemcpy(gpu_cam2base, cam2base, 4 * 4 * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(gpu_depth_im, depth_im, im_height * im_width * sizeof(float), cudaMemcpyHostToDevice);
+    // cudaMemcpy(gpu_depth_im, depth_im, im_height * im_width * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy2DToArray(cuArray, 0, 0, depth_im, im_width * sizeof(float), 
+                        im_width * sizeof(float), im_height, cudaMemcpyHostToDevice);
     cudaMemcpy(gpu_color_im, color_im, im_height * im_width * sizeof(float), cudaMemcpyHostToDevice);
     checkCUDA(__LINE__, cudaGetLastError());
 
@@ -249,7 +272,7 @@ int main(int argc, char * argv[]) {
     // Grid 维度: Z * Y
     // Block 维度: 1 (每个 block 只有一个线程，这实际上效率不高，通常 block 会设为 16x16 或 32x32)
     // 每个线程处理一行 X 方向的体素
-    Integrate <<< voxel_grid_dim_z, voxel_grid_dim_y >>>(gpu_cam_K, gpu_cam2base, gpu_depth_im, gpu_color_im,
+    Integrate <<< voxel_grid_dim_z, voxel_grid_dim_y >>>(gpu_cam_K, gpu_cam2base, texObj, gpu_color_im,
                                                          im_height, im_width, voxel_grid_dim_x, voxel_grid_dim_y, voxel_grid_dim_z,
                                                          voxel_grid_origin_x, voxel_grid_origin_y, voxel_grid_origin_z, voxel_size, trunc_margin,
                                                          gpu_voxel_grid_TSDF, gpu_voxel_grid_weight, gpu_voxel_grid_color);
@@ -287,6 +310,9 @@ int main(int argc, char * argv[]) {
   for (int i = 0; i < voxel_grid_dim_x * voxel_grid_dim_y * voxel_grid_dim_z; ++i)
     outFile.write((char*)&voxel_grid_TSDF[i], sizeof(float));
   outFile.close();
+
+  cudaDestroyTextureObject(texObj);
+  cudaFreeArray(cuArray);
 
   return 0;
 }
